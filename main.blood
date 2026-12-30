@@ -1,0 +1,330 @@
+namespace bloodascii
+
+// bloodascii: image to ASCII art, written in Blood (pre-alpha 0.0.28).
+// PPM/PGM (P2/P3/P5/P6) are parsed by hand below; PNG/JPEG/GIF/BMP and
+// friends go through Blood's first-party pkg/image decoder (RGBA out).
+
+pub struct Raster {
+    w: u64,
+    h: u64,
+    pixels: Vec<u8>,
+}
+
+pub fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+pub struct Cursor {
+    pos: u64,
+}
+
+pub fn next_token(data: [u8], mut cur: Cursor) -> str {
+    while cur.pos < data.len() {
+        let b = data[cur.pos]
+        if b == 35u8 {
+            while cur.pos < data.len() && data[cur.pos] != 10u8 { cur.pos += 1u64 }
+        } else if is_ws(b) {
+            cur.pos += 1u64
+        } else {
+            break
+        }
+    }
+    let start = cur.pos
+    while cur.pos < data.len() && !is_ws(data[cur.pos]) && data[cur.pos] != 35u8 {
+        cur.pos += 1u64
+    }
+    if start == cur.pos { return "" }
+    let bytes: Vec<u8> = []
+    let i = start
+    while i < cur.pos {
+        bytes.push(data[i])
+        i += 1u64
+    }
+    let r = try std.text.from_utf8(bytes)
+    r.ok() ?? ""
+}
+
+pub fn token_u64(data: [u8], mut cur: Cursor) -> u64 fails { std.Malformed } {
+    let tok = next_token(data, mut cur)
+    let r: Option<u64> = try std.num.parse_u64(tok)
+    if r is .Some(v) { return v }
+    fail std.Malformed { at: cur.pos }
+}
+
+pub fn push_rgb(mut pixels: Vec<u8>, vals: Vec<u64>, channels: u64) {
+    if channels == 1u64 {
+        pixels.push(vals[0].to_u8())
+        pixels.push(vals[0].to_u8())
+        pixels.push(vals[0].to_u8())
+    } else {
+        pixels.push(vals[0].to_u8())
+        pixels.push(vals[1].to_u8())
+        pixels.push(vals[2].to_u8())
+    }
+}
+
+pub fn parse_pnm(data: [u8]) -> Raster fails { std.Malformed } {
+    let cur = Cursor { pos: 0u64 }
+    let magic = next_token(data, mut cur)
+    let channels: u64 = 0u64
+    let binary = false
+    if magic == "P2" { channels = 1u64 }
+    else if magic == "P3" { channels = 3u64 }
+    else if magic == "P5" { channels = 1u64; binary = true }
+    else if magic == "P6" { channels = 3u64; binary = true }
+    else { fail std.Malformed { at: 0u64 } }
+    let w = token_u64(data, mut cur)?
+    let h = token_u64(data, mut cur)?
+    let maxval = token_u64(data, mut cur)?
+    if w == 0u64 || h == 0u64 || maxval == 0u64 || maxval > 65535u64 {
+        fail std.Malformed { at: cur.pos }
+    }
+    if w * h > 67108864u64 { fail std.Malformed { at: cur.pos } }
+    let pixels: Vec<u8> = []
+    let count = w * h
+    let i: u64 = 0u64
+    if binary {
+        if cur.pos < data.len() && is_ws(data[cur.pos]) { cur.pos += 1u64 }
+        let bytes_per: u64 = if maxval > 255u64 { 2u64 } else { 1u64 }
+        while i < count {
+            let ch: u64 = 0u64
+            let vals: Vec<u64> = []
+            while ch < channels {
+                if cur.pos + bytes_per > data.len() { fail std.Malformed { at: cur.pos } }
+                let v = if bytes_per == 2u64 {
+                    data[cur.pos].to_u64() * 256u64 + data[cur.pos + 1u64].to_u64()
+                } else {
+                    data[cur.pos].to_u64()
+                }
+                cur.pos += bytes_per
+                vals.push(v * 255u64 / maxval)
+                ch += 1u64
+            }
+            push_rgb(mut pixels, vals, channels)
+            i += 1u64
+        }
+    } else {
+        while i < count {
+            let ch: u64 = 0u64
+            let vals: Vec<u64> = []
+            while ch < channels {
+                let v = token_u64(data, mut cur)?
+                vals.push(v * 255u64 / maxval)
+                ch += 1u64
+            }
+            push_rgb(mut pixels, vals, channels)
+            i += 1u64
+        }
+    }
+    Raster { w: w, h: h, pixels: move pixels }
+}
+
+pub fn is_pnm(data: [u8]) -> bool {
+    data.len() >= 2u64 && data[0] == 80u8 &&
+        (data[1] == 50u8 || data[1] == 51u8 || data[1] == 53u8 || data[1] == 54u8)
+}
+
+pub fn luminance(r: u64, g: u64, b: u64) -> u64 {
+    (r * 2126u64 + g * 7152u64 + b * 722u64) / 10000u64
+}
+
+pub fn render(img: Raster, out_w: u64, ramp: str, invert: bool, color: bool) -> str {
+    let width = if out_w == 0u64 { 80u64 } else { out_w }
+    let out_h = img.h * width / img.w / 2u64
+    if out_h == 0u64 { out_h = 1u64 }
+    let ramp_bytes: [u8] = ramp
+    let out = std.bytes.Bytes.new()
+    let oy: u64 = 0u64
+    while oy < out_h {
+        let y0 = oy * img.h / out_h
+        let y1 = (oy + 1u64) * img.h / out_h
+        if y1 <= y0 { y1 = y0 + 1u64 }
+        let ox: u64 = 0u64
+        while ox < width {
+            let x0 = ox * img.w / width
+            let x1 = (ox + 1u64) * img.w / width
+            if x1 <= x0 { x1 = x0 + 1u64 }
+            let sr: u64 = 0u64
+            let sg: u64 = 0u64
+            let sb: u64 = 0u64
+            let n: u64 = 0u64
+            let y = y0
+            while y < y1 && y < img.h {
+                let x = x0
+                while x < x1 && x < img.w {
+                    let at = (y * img.w + x) * 3u64
+                    sr += img.pixels[at].to_u64()
+                    sg += img.pixels[at + 1u64].to_u64()
+                    sb += img.pixels[at + 2u64].to_u64()
+                    n += 1u64
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            if n == 0u64 { n = 1u64 }
+            let r = sr / n
+            let g = sg / n
+            let b = sb / n
+            let lum = luminance(r, g, b)
+            let level = if invert { 255u64 - lum } else { lum }
+            let idx = level * (ramp_bytes.len() - 1u64) / 255u64
+            if color {
+                out.push_str("\u{1b}[38;2;${r};${g};${b}m")
+            }
+            out.push_byte(ramp_bytes[idx])
+            ox += 1u64
+        }
+        if color { out.push_str("\u{1b}[0m") }
+        out.push_str("\n")
+        oy += 1u64
+    }
+    let r = try out.to_str()
+    r.ok() ?? ""
+}
+
+pub fn usage() -> str {
+    "bloodascii 0.1.0 -- image to ASCII art, written in Blood\nusage: bloodascii [OPTIONS] [FILE]\n  --width N     output columns (default 80)\n  --chars RAMP  character ramp, dark to bright (default \" .:-=+*#%@\")\n  --invert      invert brightness (for light terminals)\n  --color       ANSI truecolor foreground per character\n  --help / --version\nInput: PPM/PGM (P2/P3/P5/P6, parsed here) and PNG/JPEG/GIF/BMP/etc via\npkg/image. Reads stdin when FILE is omitted or -.\n"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let width: u64 = 80u64
+        let ramp = " .:-=+*#%@"
+        let invert = false
+        let color = false
+        let file = ""
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            let a = args[ai].clone()
+            ai += 1u64
+            if a == "--help" || a == "-h" {
+                std.sys.Stdio.write_out(usage())?
+                return
+            } else if a == "--version" {
+                std.sys.Stdio.write_out("bloodascii 0.1.0 (Blood 0.0.28)\n")?
+                return
+            } else if a == "--invert" {
+                invert = true
+            } else if a == "--color" {
+                color = true
+            } else if a == "--width" || a == "--chars" {
+                if ai >= args.len() {
+                    std.sys.Stdio.eprintln("bloodascii: ${a} needs a value")
+                    std.os.exit(2u8)
+                }
+                if a == "--width" {
+                    let r: Option<u64> = try std.num.parse_u64(args[ai])
+                    width = r ?? 0u64
+                    if width == 0u64 || width > 1000u64 {
+                        std.sys.Stdio.eprintln("bloodascii: --width must be 1..1000")
+                        std.os.exit(2u8)
+                    }
+                } else {
+                    ramp = args[ai].clone()
+                    if ramp.len() < 2u64 {
+                        std.sys.Stdio.eprintln("bloodascii: --chars needs at least 2 characters")
+                        std.os.exit(2u8)
+                    }
+                }
+                ai += 1u64
+            } else if a.starts_with("--width=") {
+                let r: Option<u64> = try std.num.parse_u64(a[8u64..a.len()].clone())
+                width = r ?? 0u64
+                if width == 0u64 || width > 1000u64 {
+                    std.sys.Stdio.eprintln("bloodascii: --width must be 1..1000")
+                    std.os.exit(2u8)
+                }
+            } else if a.starts_with("-") && a.len() > 1u64 {
+                std.sys.Stdio.eprintln("bloodascii: unknown flag ${a}")
+                std.os.exit(2u8)
+            } else if file.len() == 0u64 {
+                file = a
+            } else {
+                std.sys.Stdio.eprintln("bloodascii: unexpected argument ${a}")
+                std.os.exit(2u8)
+            }
+        }
+        let data: Vec<u8> = []
+        if file.len() == 0u64 || file == "-" {
+            let buf = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+            data = std.bytes.Bytes.into_vec(move buf)
+        } else {
+            let read = try std.sys.Fs.read(file)
+            if read is .Ok(bytes) {
+                data = bytes
+            } else {
+                std.sys.Stdio.eprintln("bloodascii: cannot read ${file}")
+                std.os.exit(1u8)
+            }
+        }
+        let img = Raster { w: 0u64, h: 0u64, pixels: [] }
+        if is_pnm(data) {
+            let parsed = try parse_pnm(data)
+            if parsed is .Ok(r) {
+                img = r
+            } else {
+                std.sys.Stdio.eprintln("bloodascii: malformed PPM/PGM input")
+                std.os.exit(1u8)
+            }
+        } else {
+            let decoded = try image.decode(data, image.Caps {})
+            if decoded is .Ok(im) {
+                let pixels: Vec<u8> = []
+                let i: u64 = 0u64
+                while i + 3u64 < im.pixels.len() {
+                    let alpha = im.pixels[i + 3u64].to_u64()
+                    pixels.push((im.pixels[i].to_u64() * alpha / 255u64).to_u8())
+                    pixels.push((im.pixels[i + 1u64].to_u64() * alpha / 255u64).to_u8())
+                    pixels.push((im.pixels[i + 2u64].to_u64() * alpha / 255u64).to_u8())
+                    i += 4u64
+                }
+                img = Raster { w: im.w.to_u64(), h: im.h.to_u64(), pixels: move pixels }
+            } else {
+                std.sys.Stdio.eprintln("bloodascii: cannot decode image (PPM/PGM/PNG/JPEG/GIF/BMP/...)")
+                std.os.exit(1u8)
+            }
+        }
+        std.sys.Stdio.write_out(render(img, width, ramp, invert, color))?
+    }
+}
+
+test "parse ascii ppm" {
+    let data: [u8] = "P3\n# comment\n2 1\n255\n255 0 0  0 0 255\n"
+    let r = try parse_pnm(data)
+    assert r.is_ok()
+    let img = r.ok() ?? Raster { w: 0u64, h: 0u64, pixels: [] }
+    assert img.w == 2u64 && img.h == 1u64
+    assert img.pixels[0] == 255u8 && img.pixels[5] == 255u8
+}
+
+test "parse binary pgm with scaling" {
+    let data: Vec<u8> = []
+    let header: [u8] = "P5\n2 2\n15\n"
+    let i: u64 = 0u64
+    while i < header.len() { data.push(header[i]); i += 1u64 }
+    data.push(0u8)
+    data.push(15u8)
+    data.push(7u8)
+    data.push(3u8)
+    let r = try parse_pnm(data)
+    assert r.is_ok()
+    let img = r.ok() ?? Raster { w: 0u64, h: 0u64, pixels: [] }
+    assert img.pixels[3] == 255u8
+    assert img.pixels[6] == 119u8
+}
+
+test "render brightness and invert" {
+    let pixels: Vec<u8> = []
+    let row: u64 = 0u64
+    while row < 2u64 {
+        pixels.push(0u8); pixels.push(0u8); pixels.push(0u8)
+        pixels.push(255u8); pixels.push(255u8); pixels.push(255u8)
+        row += 1u64
+    }
+    let img = Raster { w: 2u64, h: 2u64, pixels: move pixels }
+    let art = render(img, 2u64, " .#", false, false)
+    assert art == " #\n"
+    let inv = render(img, 2u64, " .#", true, false)
+    assert inv == "# \n"
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "bloodascii"
+    version: "0.1.0"
+    entry: "bloodascii.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "image", source: .Blood }]
+}
